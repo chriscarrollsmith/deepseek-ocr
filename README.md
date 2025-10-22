@@ -16,7 +16,7 @@ uv run modal run main.py
 
 This downloads a sample receipt image and prints the detected text:
 
-![Sample receipt](https://modal-cdn.com/cdnbot/Brandys-walmart-receipt-8g68_a_hk_f9c25fce.webp)
+![Sample receipt](sample-receipt.webp)
 
 ```
 Give us feedback @ survey.walmart.com  
