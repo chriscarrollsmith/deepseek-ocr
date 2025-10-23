@@ -1,4 +1,5 @@
 from typing import Optional, List, Dict, Any
+import logging
 
 import modal
 
@@ -36,6 +37,18 @@ volumes = {HF_CACHE_PATH: hf_cache_volume}
 _tokenizer = None
 _model = None
 
+# Logger setup
+logger = logging.getLogger("deepseek_ocr")
+logger.addHandler(logging.StreamHandler())
+logger.setLevel(logging.WARNING)
+
+def _configure_logger(verbose: bool) -> None:
+    global logger
+    # Avoid adding multiple handlers across repeated invocations
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+
 def _ensure_model_loaded():
     global _tokenizer, _model
     if _model is not None and _tokenizer is not None:
@@ -50,7 +63,8 @@ def _ensure_model_loaded():
         "use_safetensors": True,
     }
     try:
-        import flash_attn  # type: ignore
+        import importlib
+        importlib.import_module("flash_attn")
         attn_kwargs["_attn_implementation"] = "flash_attention_2"
     except Exception:
         # Let transformers choose the best available implementation (e.g., SDPA)
@@ -102,6 +116,7 @@ def parse_document(
     crop_mode: bool = False,
     auto_size: bool = False,
     mode: Optional[str] = None,  # "base" | "gundam" (overrides sizes if set)
+    verbose: bool = False,
 ) -> str:
     """
     Args:
@@ -115,11 +130,13 @@ def parse_document(
     """
     from tempfile import NamedTemporaryFile, TemporaryDirectory
     import os
-    import glob
+    # glob not needed with recursive walk; keep import list minimal
     import json
     from PIL import Image, ImageOps
     import io
+    import contextlib
 
+    _configure_logger(verbose)
     tokenizer, model = _ensure_model_loaded()
 
     default_prompt = "<image>\nFree OCR."
@@ -159,47 +176,138 @@ def parse_document(
     # DeepSeek's infer API
     # Note: Depending on upstream changes, return type may vary (str/dict/list).
     with TemporaryDirectory(prefix="deepseek-ocr-") as tmp_out:
-        result = model.infer(
-            tokenizer,
-            prompt=prompt,
-            image_file=image_path,
-            output_path=tmp_out,           # writable temp directory
-            base_size=base_size,
-            image_size=image_size,
-            crop_mode=crop_mode,
-            save_results=True,
-            test_compress=True,
-        )
+        if verbose:
+            print(f"[deepseek-ocr] infer tmp_out: {tmp_out}")
+        logger.debug(f"infer tmp_out: {tmp_out}")
+        _stdout_buf = io.StringIO()
+        _stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
+            result = model.infer(
+                tokenizer,
+                prompt=prompt,
+                image_file=image_path,
+                output_path=tmp_out,           # writable temp directory
+                base_size=base_size,
+                image_size=image_size,
+                crop_mode=crop_mode,
+                save_results=True,
+                test_compress=True,
+            )
+        captured_stdout = _stdout_buf.getvalue()
+        captured_stderr = _stderr_buf.getvalue()
+        if verbose:
+            print(f"[deepseek-ocr] captured stdout len={len(captured_stdout)} stderr len={len(captured_stderr)}")
+        logger.debug(f"infer result type={type(result).__name__}")
 
         # Normalize to markdown string while temp dir is available
         if isinstance(result, str):
+            logger.debug(f"infer str length={len(result)}")
             return result
         if isinstance(result, dict):
             for key in ("markdown", "md", "text", "output"):
                 if key in result and isinstance(result[key], str):
+                    logger.debug(f"infer dict contains '{key}' length={len(result[key])}")
                     return result[key]
             return json.dumps(result, ensure_ascii=False)
         if isinstance(result, (list, tuple)):
             if result and isinstance(result[0], dict):
                 for key in ("markdown", "md", "text", "output"):
                     if key in result[0] and isinstance(result[0][key], str):
+                        logger.debug(f"infer list[0] contains '{key}' length={len(result[0][key])}")
                         return result[0][key]
             return json.dumps(result, ensure_ascii=False)
 
-        # Fallback: try reading artifacts written by DeepSeek into tmp_out
+        # Fallback: search recursively for artifacts written by DeepSeek into tmp_out
         candidate_paths = []
-        for pattern in ("*.md", "*.txt", "*.json"):
-            candidate_paths.extend(glob.glob(os.path.join(tmp_out, pattern)))
+        for root, _, files in os.walk(tmp_out):
+            for name in files:
+                lower = name.lower()
+                if lower.endswith((".md", ".txt", ".json")):
+                    candidate_paths.append(os.path.join(root, name))
+        if verbose:
+            print(f"[deepseek-ocr] discovered artifacts: {len(candidate_paths)}")
+        logger.debug(f"discovered artifacts: {len(candidate_paths)}")
         if candidate_paths:
-            candidate_paths.sort(key=lambda p: os.path.getsize(p), reverse=True)
+            # Prefer larger files, but prioritize markdown/text extensions over json when sizes are similar
+            def sort_key(p: str):
+                ext = os.path.splitext(p)[1].lower()
+                ext_rank = {".md": 0, ".txt": 1, ".json": 2}.get(ext, 3)
+                return (ext_rank, -os.path.getsize(p))
+            candidate_paths.sort(key=sort_key)
             top = candidate_paths[0]
+            if verbose:
+                print(f"[deepseek-ocr] selected artifact: {top} size={os.path.getsize(top)}")
+            logger.debug(f"selected artifact: {top} size={os.path.getsize(top)}")
             try:
-                with open(top, "r", encoding="utf-8") as fh:
-                    return fh.read()
+                if top.lower().endswith(".json"):
+                    import json as _json
+                    with open(top, "r", encoding="utf-8") as fh:
+                        data = _json.load(fh)
+                    # Try to extract common text fields
+                    if isinstance(data, dict):
+                        for key in ("markdown", "md", "text", "output"):
+                            val = data.get(key)
+                            if isinstance(val, str) and val.strip():
+                                if verbose:
+                                    print(f"[deepseek-ocr] json artifact contains '{key}' length={len(val)}")
+                                logger.debug(f"json artifact contains '{key}' length={len(val)}")
+                                return val
+                        return _json.dumps(data, ensure_ascii=False)
+                    if isinstance(data, list) and data:
+                        first = data[0]
+                        if isinstance(first, dict):
+                            for key in ("markdown", "md", "text", "output"):
+                                val = first.get(key)
+                                if isinstance(val, str) and val.strip():
+                                    if verbose:
+                                        print(f"[deepseek-ocr] json list[0] contains '{key}' length={len(val)}")
+                                    logger.debug(f"json list[0] contains '{key}' length={len(val)}")
+                                    return val
+                        return _json.dumps(data, ensure_ascii=False)
+                else:
+                    with open(top, "r", encoding="utf-8") as fh:
+                        content = fh.read()
+                        if content:
+                            if verbose:
+                                print(f"[deepseek-ocr] text artifact length={len(content)}")
+                            logger.debug(f"text artifact length={len(content)}")
+                            return content
             except Exception:
                 pass
 
-        return "" if result is None else str(result)
+        # Final fallback: try to parse OCR text from captured stdout when model result/artifacts are empty
+        def _extract_from_stdout(text: str) -> str:
+            if not text:
+                return ""
+            end_idx = text.find("===============save results")
+            candidate = text if end_idx == -1 else text[:end_idx]
+            # Drop banners and progress lines likely unrelated to OCR
+            drop_prefixes = (
+                "==========", "Container image", "This container image", "By pulling and using",
+                "https://", "/opt/conda/lib/python3", "The attention mask", "Setting `pad_token_id`",
+                "The `seen_tokens`", "`get_max_cache()", "BASE:", "NO PATCHES", "image:", "other:",
+            )
+            lines = []
+            for ln in candidate.splitlines():
+                s = ln.strip()
+                if not s:
+                    lines.append(ln)
+                    continue
+                if any(s.startswith(p) for p in drop_prefixes):
+                    continue
+                if s.endswith("it/s]"):
+                    continue
+                lines.append(ln)
+            return "\n".join(lines).strip()
+
+        fallback = "" if result is None else str(result)
+        if not fallback.strip():
+            stdout_text = _extract_from_stdout(captured_stdout)
+            if verbose:
+                print(f"[deepseek-ocr] stdout-derived length={len(stdout_text)}")
+            if stdout_text.strip():
+                return stdout_text
+        return fallback
 
 
 @app.function(gpu="l4", retries=3, volumes=volumes, image=inference_image, timeout=1800)
@@ -212,6 +320,7 @@ def parse_pdf(
     auto_size: bool = False,
     mode: Optional[str] = None,
     dpi: int = 300,
+    verbose: bool = False,
 ) -> Dict[str, Any]:
     """
     Process a PDF document and return OCR results for each page.
@@ -232,6 +341,7 @@ def parse_pdf(
             - total_pages: int
             - results: List of dicts with {page: int, success: bool, result: str, error: Optional[str]}
     """
+    _configure_logger(verbose)
     # Convert PDF to images
     try:
         images = pdf_to_images(pdf_document, dpi=dpi)
@@ -262,6 +372,7 @@ def parse_pdf(
                 crop_mode=crop_mode,
                 auto_size=auto_size,
                 mode=mode,
+                verbose=verbose,
             )
             results.append({
                 "page": page_num,
@@ -292,6 +403,7 @@ def parse_batch(
     auto_size: bool = False,
     mode: Optional[str] = None,
     dpi: int = 300,
+    verbose: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Process multiple documents (images and/or PDFs) in batch.
@@ -314,6 +426,7 @@ def parse_batch(
             - success: bool
             - error: Optional[str]
     """
+    _configure_logger(verbose)
     results = []
 
     for doc in documents:
@@ -333,6 +446,7 @@ def parse_batch(
                     auto_size=auto_size,
                     mode=mode,
                     dpi=dpi,
+                    verbose=verbose,
                 )
                 results.append({
                     "filename": filename,
@@ -350,6 +464,7 @@ def parse_batch(
                     crop_mode=crop_mode,
                     auto_size=auto_size,
                     mode=mode,
+                    verbose=verbose,
                 )
                 results.append({
                     "filename": filename,
@@ -377,21 +492,61 @@ def main(
     pdf: bool = False,
     dpi: int = 300,
     batch: bool = False,
+    output: Optional[str] = None,
+    verbose: bool = False,
 ):
     """
     Test locally against Modal by running:
         # Single image:
-        modal run main.py --document-filename ./sample.webp
+        modal run main.py --document-filename ./sample.webp --output ./out.md
 
         # PDF (processes all pages):
-        modal run main.py --document-filename ./doc.pdf --pdf
+        # write combined Markdown to a file
+        modal run main.py --document-filename ./doc.pdf --pdf --output ./doc.md
+        # or write results into a directory (filename inferred)
+        modal run main.py --document-filename ./doc.pdf --pdf --output ./outputs/
 
         # Batch processing (multiple files):
-        modal run main.py --batch --document-filename file1.png --document-filename file2.pdf
+        # requires --output to be a directory
+        modal run main.py --batch --document-filename file1.png --document-filename file2.pdf --output ./batch_outputs/
     """
     import urllib.request
     from pathlib import Path
+    from typing import Tuple
     
+    def _is_dir_like(path: Path, raw: Optional[str]) -> bool:
+        """Heuristic: treat as directory if it exists as dir or the raw ends with a slash."""
+        if path.exists() and path.is_dir():
+            return True
+        if raw is None:
+            return False
+        return raw.endswith(("/", "\\"))
+
+    def _resolve_single_output_path(
+        out: Optional[str],
+        fallback_stem: str,
+    ) -> Tuple[Optional[Path], bool]:
+        """Return (path, is_directory_destination) for single artifact writes.
+        If out is None, returns (None, False).
+        If out is dir-like, returns dir/fallback_stem.md.
+        If out is file-like, returns file path.
+        """
+        if out is None:
+            return None, False
+        out_path = Path(out)
+        if _is_dir_like(out_path, out):
+            out_path.mkdir(parents=True, exist_ok=True)
+            return out_path / f"{fallback_stem}.md", True
+        # ensure parent exists for file-like
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        return out_path, False
+
+    def _write_text(content: str, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+
+    _configure_logger(verbose)
+
     if batch:
         # Batch mode: process multiple files
         if not document_filename:
@@ -417,33 +572,76 @@ def main(
             })
 
         print(f"Processing {len(documents)} documents in batch mode...")
+        # For batch writes, output (if provided) must be a directory
+        out_dir: Optional[Path] = None
+        if output is not None:
+            out_dir = Path(output)
+            if not _is_dir_like(out_dir, output):
+                print("Error: --batch requires --output to be a directory (e.g., ./out_dir/)")
+                return
+            out_dir.mkdir(parents=True, exist_ok=True)
         results = parse_batch.remote(
             documents=documents,
             mode=mode,
             auto_size=auto_size,
             prompt=prompt,
             dpi=dpi,
+            verbose=verbose,
         )
 
         for result in results:
-            print(f"\n{'='*60}")
-            print(f"File: {result['filename']}")
-            print(f"Type: {'PDF' if result['is_pdf'] else 'Image'}")
-            print(f"Success: {result['success']}")
-            if result['success']:
-                if result['is_pdf']:
-                    pdf_result = result['result']
-                    print(f"Total pages: {pdf_result['total_pages']}")
-                    for page_result in pdf_result['results']:
-                        print(f"\n--- Page {page_result['page']} ---")
-                        if page_result['success']:
-                            print(page_result['result'])
-                        else:
-                            print(f"Error: {page_result.get('error', 'Unknown error')}")
+            filename = result['filename']
+            is_pdf = result['is_pdf']
+            success = result['success']
+            stem = Path(filename).stem
+
+            if out_dir is not None:
+                # Write to files in the output directory
+                if success:
+                    if is_pdf:
+                        pdf_result = result['result']
+                        # combine into a single markdown per PDF
+                        sections = [f"# {filename}", f"Total pages: {pdf_result['total_pages']}", ""]
+                        for page_result in pdf_result['results']:
+                            page_num = page_result['page']
+                            sections.append(f"## Page {page_num}")
+                            if page_result['success']:
+                                sections.append(str(page_result['result']))
+                            else:
+                                sections.append(f"Error: {page_result.get('error', 'Unknown error')}")
+                            sections.append("")
+                        combined = "\n".join(sections)
+                        dest = out_dir / f"{stem}.md"
+                        _write_text(combined, dest)
+                        print(f"Wrote {dest}")
+                    else:
+                        dest = out_dir / f"{stem}.md"
+                        _write_text(str(result['result']), dest)
+                        print(f"Wrote {dest}")
                 else:
-                    print(result['result'])
+                    dest = out_dir / f"{stem}.error.txt"
+                    _write_text(f"Error: {result.get('error', 'Unknown error')}", dest)
+                    print(f"Wrote {dest}")
             else:
-                print(f"Error: {result.get('error', 'Unknown error')}")
+                # No output dir: keep printing to stdout
+                print(f"\n{'='*60}")
+                print(f"File: {filename}")
+                print(f"Type: {'PDF' if is_pdf else 'Image'}")
+                print(f"Success: {success}")
+                if success:
+                    if is_pdf:
+                        pdf_result = result['result']
+                        print(f"Total pages: {pdf_result['total_pages']}")
+                        for page_result in pdf_result['results']:
+                            print(f"\n--- Page {page_result['page']} ---")
+                            if page_result['success']:
+                                print(page_result['result'])
+                            else:
+                                print(f"Error: {page_result.get('error', 'Unknown error')}")
+                    else:
+                        print(result['result'])
+                else:
+                    print(f"Error: {result.get('error', 'Unknown error')}")
 
     elif pdf:
         # PDF mode: process multi-page PDF
@@ -464,19 +662,33 @@ def main(
             auto_size=auto_size,
             prompt=prompt,
             dpi=dpi,
+            verbose=verbose,
         )
-
-        print(f"\nTotal pages: {result['total_pages']}")
-        print(f"Success: {result['success']}")
-
-        for page_result in result['results']:
-            print(f"\n{'='*60}")
-            print(f"Page {page_result['page']}")
-            print('='*60)
-            if page_result['success']:
-                print(page_result['result'])
-            else:
-                print(f"Error: {page_result.get('error', 'Unknown error')}")
+        out_path, dir_like = _resolve_single_output_path(output, Path(document_filename).stem)
+        if out_path is not None:
+            # Write combined markdown
+            sections = [f"# {Path(document_filename).name}", f"Total pages: {result['total_pages']}", f"Success: {result['success']}", ""]
+            for page_result in result['results']:
+                sections.append(f"## Page {page_result['page']}")
+                if page_result['success']:
+                    sections.append(str(page_result['result']))
+                else:
+                    sections.append(f"Error: {page_result.get('error', 'Unknown error')}")
+                sections.append("")
+            combined = "\n".join(sections)
+            _write_text(combined, out_path)
+            print(f"Wrote {out_path}")
+        else:
+            print(f"\nTotal pages: {result['total_pages']}")
+            print(f"Success: {result['success']}")
+            for page_result in result['results']:
+                print(f"\n{'='*60}")
+                print(f"Page {page_result['page']}")
+                print('='*60)
+                if page_result['success']:
+                    print(page_result['result'])
+                else:
+                    print(f"Error: {page_result.get('error', 'Unknown error')}")
 
     else:
         # Single image mode (original behavior)
@@ -494,5 +706,12 @@ def main(
             image = p.read_bytes()
             print(f"running OCR on {p}")
 
-        md = parse_document.remote(image, mode=mode, auto_size=auto_size, prompt=prompt)
-        print(md)
+        md = parse_document.remote(image, mode=mode, auto_size=auto_size, prompt=prompt, verbose=verbose)
+        # Determine output destination
+        fallback_stem = Path(document_filename).stem if document_filename else "output"
+        out_path, dir_like = _resolve_single_output_path(output, fallback_stem)
+        if out_path is not None:
+            _write_text(str(md), out_path)
+            print(f"Wrote {out_path}")
+        else:
+            print(md)
