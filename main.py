@@ -287,6 +287,9 @@ def parse_document(
                 "https://", "/opt/conda/lib/python3", "The attention mask", "Setting `pad_token_id`",
                 "The `seen_tokens`", "`get_max_cache()", "BASE:", "NO PATCHES", "image:", "other:",
             )
+            stats_prefixes = (
+                "image size:", "valid image tokens:", "output texts tokens", "compression ratio:",
+            )
             lines = []
             for ln in candidate.splitlines():
                 s = ln.strip()
@@ -294,6 +297,8 @@ def parse_document(
                     lines.append(ln)
                     continue
                 if any(s.startswith(p) for p in drop_prefixes):
+                    continue
+                if any(s.lower().startswith(p) for p in stats_prefixes):
                     continue
                 if s.endswith("it/s]"):
                     continue
