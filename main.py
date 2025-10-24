@@ -1,4 +1,5 @@
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, cast
+from pathlib import PurePosixPath
 import logging
 import atexit
 
@@ -28,7 +29,7 @@ inference_image = (
 
 # Persistent HF cache to avoid re-downloading weights on new containers
 hf_cache_volume = modal.Volume.from_name("hf-cache-deepseek", create_if_missing=True)
-volumes = {HF_CACHE_PATH: hf_cache_volume}
+volumes: Dict[str | PurePosixPath, Any] = {HF_CACHE_PATH: hf_cache_volume}
 
 # Lazy, per-container vLLM instance
 _llm = None
@@ -44,6 +45,8 @@ def _configure_logger(verbose: bool) -> None:
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler())
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    # Suppress noisy vLLM engine shutdown errors
+    logging.getLogger("vllm").setLevel(logging.CRITICAL)
 
 def _ensure_model_loaded():
     global _llm
@@ -69,7 +72,7 @@ def _shutdown_llm():
     global _llm
     if _llm is not None:
         try:
-            _llm.shutdown()
+            cast(Any, _llm).shutdown()
         except Exception:
             # Ignore errors during shutdown - this is cleanup
             pass
@@ -91,16 +94,16 @@ def pdf_to_images(pdf_data: bytes, dpi: int = 300) -> List[bytes]:
     Returns:
         List of PNG image data as bytes
     """
-    import fitz  # PyMuPDF
+    import pymupdf  # type: ignore[import-untyped]
 
     images = []
-    pdf = fitz.open(stream=pdf_data, filetype="pdf")
+    pdf = pymupdf.open(stream=pdf_data, filetype="pdf")
 
     for page_num in range(pdf.page_count):
         page = pdf[page_num]
         # Render page to pixmap at specified DPI
-        mat = fitz.Matrix(dpi / 72, dpi / 72)  # 72 is default DPI
-        pix = page.get_pixmap(matrix=mat)
+        mat = pymupdf.Matrix(dpi / 72, dpi / 72)  # 72 is default DPI
+        pix = page.get_pixmap(matrix=mat)  # type: ignore[call-arg]
         # Convert to PNG bytes
         img_bytes = pix.tobytes("png")
         images.append(img_bytes)
@@ -118,6 +121,7 @@ def parse_document(
     crop_mode: bool = False,
     auto_size: bool = False,
     mode: Optional[str] = None,  # "base" | "gundam" (overrides sizes if set)
+    manage_engine: bool = False,
     verbose: bool = False,
 ) -> str:
     """
@@ -164,8 +168,12 @@ def parse_document(
         skip_special_tokens=False,
     )
 
-    outputs = llm.generate(model_input, sampling_param)
-    return outputs[0].outputs[0].text
+    llm_any: Any = llm
+    outputs = llm_any.generate(model_input, sampling_param)
+    result_text = outputs[0].outputs[0].text
+    if manage_engine:
+        _shutdown_llm()
+    return result_text
 
 
 @app.function(gpu="l4", retries=3, volumes=volumes, image=inference_image, timeout=1800)
@@ -178,6 +186,7 @@ def parse_pdf(
     auto_size: bool = False,
     mode: Optional[str] = None,
     dpi: int = 300,
+    manage_engine: bool = False,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -230,6 +239,7 @@ def parse_pdf(
                 crop_mode=crop_mode,
                 auto_size=auto_size,
                 mode=mode,
+                manage_engine=False,
                 verbose=verbose,
             )
             results.append({
@@ -244,11 +254,14 @@ def parse_pdf(
                 "error": f"Page {page_num} processing failed: {str(e)}",
             })
 
-    return {
+    output_payload = {
         "success": True,
         "total_pages": len(images),
         "results": results,
     }
+    if manage_engine:
+        _shutdown_llm()
+    return output_payload
 
 
 @app.function(gpu="l4", retries=3, volumes=volumes, image=inference_image, timeout=3600)
@@ -261,6 +274,7 @@ def parse_batch(
     auto_size: bool = False,
     mode: Optional[str] = None,
     dpi: int = 300,
+    manage_engine: bool = False,
     verbose: bool = False,
 ) -> List[Dict[str, Any]]:
     """
@@ -288,15 +302,18 @@ def parse_batch(
     results = []
 
     for doc in documents:
-        filename = doc.get("filename", "unknown")
-        data = doc.get("data")
-        is_pdf = doc.get("is_pdf", False)
+        filename = str(doc.get("filename", "unknown"))
+        data_any = doc.get("data")
+        if not isinstance(data_any, (bytes, bytearray)):
+            raise TypeError(f"Document '{filename}' has invalid data type; expected bytes")
+        data_bytes = bytes(data_any)
+        is_pdf = bool(doc.get("is_pdf", False))
 
         try:
             if is_pdf:
                 # Process as PDF using .local() since we're in a Modal function
                 pdf_result = parse_pdf.local(
-                    pdf_document=data,
+                    pdf_document=data_bytes,
                     prompt=prompt,
                     base_size=base_size,
                     image_size=image_size,
@@ -304,6 +321,7 @@ def parse_batch(
                     auto_size=auto_size,
                     mode=mode,
                     dpi=dpi,
+                    manage_engine=False,
                     verbose=verbose,
                 )
                 results.append({
@@ -315,13 +333,14 @@ def parse_batch(
             else:
                 # Process as image using .local() since we're in a Modal function
                 result = parse_document.local(
-                    document=data,
+                    document=data_bytes,
                     prompt=prompt,
                     base_size=base_size,
                     image_size=image_size,
                     crop_mode=crop_mode,
                     auto_size=auto_size,
                     mode=mode,
+                    manage_engine=False,
                     verbose=verbose,
                 )
                 results.append({
@@ -338,6 +357,8 @@ def parse_batch(
                 "success": False,
             })
 
+    if manage_engine:
+        _shutdown_llm()
     return results
 
 
@@ -444,6 +465,7 @@ def main(
             auto_size=auto_size,
             prompt=prompt,
             dpi=dpi,
+            manage_engine=True,
             verbose=verbose,
         )
 
@@ -520,6 +542,7 @@ def main(
             auto_size=auto_size,
             prompt=prompt,
             dpi=dpi,
+            manage_engine=True,
             verbose=verbose,
         )
         out_path, dir_like = _resolve_single_output_path(output, Path(document_filename).stem)
@@ -564,7 +587,7 @@ def main(
             image = p.read_bytes()
             print(f"running OCR on {p}")
 
-        md = parse_document.remote(image, mode=mode, auto_size=auto_size, prompt=prompt, verbose=verbose)
+        md = parse_document.remote(image, mode=mode, auto_size=auto_size, prompt=prompt, manage_engine=True, verbose=verbose)
         # Determine output destination
         fallback_stem = Path(document_filename).stem if document_filename else "output"
         out_path, dir_like = _resolve_single_output_path(output, fallback_stem)
