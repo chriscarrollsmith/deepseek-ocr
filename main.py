@@ -1,5 +1,6 @@
 from typing import Optional, List, Dict, Any
 import logging
+import atexit
 
 import modal
 
@@ -21,11 +22,7 @@ inference_image = (
         "TORCH_CUDA_ARCH_LIST": "8.9",
     })
     .run_commands(
-        "pip install --upgrade pip && pip install transformers==4.46.3 accelerate==1.1.1 safetensors==0.4.5 einops easydict addict pillow==12.0.0 PyMuPDF==1.25.2"
-    )
-    .run_commands(
-        # Build flash-attn after torch; continue if build fails (we fallback to eager)
-        "python -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)' && pip install --no-build-isolation flash-attn==2.7.3 || true"
+        "pip install --upgrade pip && pip install pillow==12.0.0 PyMuPDF==1.25.2 && pip install -U vllm --pre --extra-index-url https://wheels.vllm.ai/nightly"
     )
 )
 
@@ -33,9 +30,8 @@ inference_image = (
 hf_cache_volume = modal.Volume.from_name("hf-cache-deepseek", create_if_missing=True)
 volumes = {HF_CACHE_PATH: hf_cache_volume}
 
-# Lazy, per-container model cache
-_tokenizer = None
-_model = None
+# Lazy, per-container vLLM instance
+_llm = None
 
 # Logger setup
 logger = logging.getLogger("deepseek_ocr")
@@ -50,31 +46,38 @@ def _configure_logger(verbose: bool) -> None:
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
 
 def _ensure_model_loaded():
-    global _tokenizer, _model
-    if _model is not None and _tokenizer is not None:
-        return _tokenizer, _model
+    global _llm
+    if _llm is not None:
+        return _llm
 
-    import torch
-    from transformers import AutoModel, AutoTokenizer
+    from vllm import LLM
+    from vllm.model_executor.models.deepseek_ocr import (
+        NGramPerReqLogitsProcessor,
+    )
 
-    _tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
-    attn_kwargs = {
-        "trust_remote_code": True,
-        "use_safetensors": True,
-    }
-    try:
-        import importlib
-        importlib.import_module("flash_attn")
-        attn_kwargs["_attn_implementation"] = "flash_attention_2"
-    except Exception:
-        # Let transformers choose the best available implementation (e.g., SDPA)
-        pass
-    _model = AutoModel.from_pretrained(MODEL_NAME, **attn_kwargs)
-    # Use GPU bf16 if available
-    if torch.cuda.is_available():
-        _model = _model.to(torch.bfloat16).cuda()
-    _model = _model.eval()
-    return _tokenizer, _model
+    _llm = LLM(
+        model=MODEL_NAME,
+        enable_prefix_caching=False,
+        mm_processor_cache_gb=0,
+        logits_processors=[NGramPerReqLogitsProcessor],
+    )
+    return _llm
+
+
+def _shutdown_llm():
+    """Cleanly shutdown the vLLM engine to avoid the 'died unexpectedly' error."""
+    global _llm
+    if _llm is not None:
+        try:
+            _llm.shutdown()
+        except Exception:
+            # Ignore errors during shutdown - this is cleanup
+            pass
+        _llm = None
+
+
+# Register shutdown handler
+atexit.register(_shutdown_llm)
 
 
 def pdf_to_images(pdf_data: bytes, dpi: int = 300) -> List[bytes]:
@@ -89,7 +92,6 @@ def pdf_to_images(pdf_data: bytes, dpi: int = 300) -> List[bytes]:
         List of PNG image data as bytes
     """
     import fitz  # PyMuPDF
-    import io
 
     images = []
     pdf = fitz.open(stream=pdf_data, filetype="pdf")
@@ -128,191 +130,42 @@ def parse_document(
     Returns:
         Markdown string.
     """
-    from tempfile import NamedTemporaryFile, TemporaryDirectory
-    import os
-    # glob not needed with recursive walk; keep import list minimal
-    import json
     from PIL import Image, ImageOps
     import io
-    import contextlib
+    from vllm import SamplingParams
 
     _configure_logger(verbose)
-    tokenizer, model = _ensure_model_loaded()
+    llm = _ensure_model_loaded()
 
     default_prompt = "<image>\nFree OCR."
     if not prompt:
         prompt = default_prompt
-    # Normalize: ensure image token is present
     if not prompt.lstrip().startswith("<image>"):
         prompt = "<image>\n" + prompt
 
-    # Normalize orientation and save as PNG for downstream consumers
+    # Normalize orientation and convert to RGB
     with Image.open(io.BytesIO(document)) as _raw:
         im = ImageOps.exif_transpose(_raw).convert("RGB")
-        width, height = im.size
-        with NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            im.save(tmp, format="PNG")
-            image_path = tmp.name
 
-    # Optionally auto-select sizes based on image dimensions (Native modes only)
-    if auto_size:
-        max_dim = max(width, height)
-        if max_dim <= 640:
-            base_size = 640
-            image_size = 640
-        elif max_dim <= 1024:
-            base_size = 1024
-            image_size = 1024
-        else:
-            base_size = 1280
-            image_size = 1280
+    model_input = [{
+        "prompt": prompt,
+        "multi_modal_data": {"image": im},
+    }]
 
-    # Resolution mode overrides
-    if mode == "gundam":
-        base_size, image_size, crop_mode = 1024, 640, True
-    elif mode == "base":
-        base_size, image_size, crop_mode = 1024, 1024, False
+    sampling_param = SamplingParams(
+        temperature=0.0,
+        max_tokens=8192,
+        # ngram logit processor args
+        extra_args=dict(
+            ngram_size=30,
+            window_size=90,
+            whitelist_token_ids={128821, 128822},  # whitelist: <td>, </td>
+        ),
+        skip_special_tokens=False,
+    )
 
-    # DeepSeek's infer API
-    # Note: Depending on upstream changes, return type may vary (str/dict/list).
-    with TemporaryDirectory(prefix="deepseek-ocr-") as tmp_out:
-        if verbose:
-            print(f"[deepseek-ocr] infer tmp_out: {tmp_out}")
-        logger.debug(f"infer tmp_out: {tmp_out}")
-        _stdout_buf = io.StringIO()
-        _stderr_buf = io.StringIO()
-        with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
-            result = model.infer(
-                tokenizer,
-                prompt=prompt,
-                image_file=image_path,
-                output_path=tmp_out,           # writable temp directory
-                base_size=base_size,
-                image_size=image_size,
-                crop_mode=crop_mode,
-                save_results=True,
-                test_compress=True,
-            )
-        captured_stdout = _stdout_buf.getvalue()
-        captured_stderr = _stderr_buf.getvalue()
-        if verbose:
-            print(f"[deepseek-ocr] captured stdout len={len(captured_stdout)} stderr len={len(captured_stderr)}")
-        logger.debug(f"infer result type={type(result).__name__}")
-
-        # Normalize to markdown string while temp dir is available
-        if isinstance(result, str):
-            logger.debug(f"infer str length={len(result)}")
-            return result
-        if isinstance(result, dict):
-            for key in ("markdown", "md", "text", "output"):
-                if key in result and isinstance(result[key], str):
-                    logger.debug(f"infer dict contains '{key}' length={len(result[key])}")
-                    return result[key]
-            return json.dumps(result, ensure_ascii=False)
-        if isinstance(result, (list, tuple)):
-            if result and isinstance(result[0], dict):
-                for key in ("markdown", "md", "text", "output"):
-                    if key in result[0] and isinstance(result[0][key], str):
-                        logger.debug(f"infer list[0] contains '{key}' length={len(result[0][key])}")
-                        return result[0][key]
-            return json.dumps(result, ensure_ascii=False)
-
-        # Fallback: search recursively for artifacts written by DeepSeek into tmp_out
-        candidate_paths = []
-        for root, _, files in os.walk(tmp_out):
-            for name in files:
-                lower = name.lower()
-                if lower.endswith((".md", ".txt", ".json")):
-                    candidate_paths.append(os.path.join(root, name))
-        if verbose:
-            print(f"[deepseek-ocr] discovered artifacts: {len(candidate_paths)}")
-        logger.debug(f"discovered artifacts: {len(candidate_paths)}")
-        if candidate_paths:
-            # Prefer larger files, but prioritize markdown/text extensions over json when sizes are similar
-            def sort_key(p: str):
-                ext = os.path.splitext(p)[1].lower()
-                ext_rank = {".md": 0, ".txt": 1, ".json": 2}.get(ext, 3)
-                return (ext_rank, -os.path.getsize(p))
-            candidate_paths.sort(key=sort_key)
-            top = candidate_paths[0]
-            if verbose:
-                print(f"[deepseek-ocr] selected artifact: {top} size={os.path.getsize(top)}")
-            logger.debug(f"selected artifact: {top} size={os.path.getsize(top)}")
-            try:
-                if top.lower().endswith(".json"):
-                    import json as _json
-                    with open(top, "r", encoding="utf-8") as fh:
-                        data = _json.load(fh)
-                    # Try to extract common text fields
-                    if isinstance(data, dict):
-                        for key in ("markdown", "md", "text", "output"):
-                            val = data.get(key)
-                            if isinstance(val, str) and val.strip():
-                                if verbose:
-                                    print(f"[deepseek-ocr] json artifact contains '{key}' length={len(val)}")
-                                logger.debug(f"json artifact contains '{key}' length={len(val)}")
-                                return val
-                        return _json.dumps(data, ensure_ascii=False)
-                    if isinstance(data, list) and data:
-                        first = data[0]
-                        if isinstance(first, dict):
-                            for key in ("markdown", "md", "text", "output"):
-                                val = first.get(key)
-                                if isinstance(val, str) and val.strip():
-                                    if verbose:
-                                        print(f"[deepseek-ocr] json list[0] contains '{key}' length={len(val)}")
-                                    logger.debug(f"json list[0] contains '{key}' length={len(val)}")
-                                    return val
-                        return _json.dumps(data, ensure_ascii=False)
-                else:
-                    with open(top, "r", encoding="utf-8") as fh:
-                        content = fh.read()
-                        if content:
-                            if verbose:
-                                print(f"[deepseek-ocr] text artifact length={len(content)}")
-                            logger.debug(f"text artifact length={len(content)}")
-                            return content
-            except Exception:
-                pass
-
-        # Final fallback: try to parse OCR text from captured stdout when model result/artifacts are empty
-        def _extract_from_stdout(text: str) -> str:
-            if not text:
-                return ""
-            end_idx = text.find("===============save results")
-            candidate = text if end_idx == -1 else text[:end_idx]
-            # Drop banners and progress lines likely unrelated to OCR
-            drop_prefixes = (
-                "==========", "Container image", "This container image", "By pulling and using",
-                "https://", "/opt/conda/lib/python3", "The attention mask", "Setting `pad_token_id`",
-                "The `seen_tokens`", "`get_max_cache()", "BASE:", "NO PATCHES", "image:", "other:",
-            )
-            stats_prefixes = (
-                "image size:", "valid image tokens:", "output texts tokens", "compression ratio:",
-            )
-            lines = []
-            for ln in candidate.splitlines():
-                s = ln.strip()
-                if not s:
-                    lines.append(ln)
-                    continue
-                if any(s.startswith(p) for p in drop_prefixes):
-                    continue
-                if any(s.lower().startswith(p) for p in stats_prefixes):
-                    continue
-                if s.endswith("it/s]"):
-                    continue
-                lines.append(ln)
-            return "\n".join(lines).strip()
-
-        fallback = "" if result is None else str(result)
-        if not fallback.strip():
-            stdout_text = _extract_from_stdout(captured_stdout)
-            if verbose:
-                print(f"[deepseek-ocr] stdout-derived length={len(stdout_text)}")
-            if stdout_text.strip():
-                return stdout_text
-        return fallback
+    outputs = llm.generate(model_input, sampling_param)
+    return outputs[0].outputs[0].text
 
 
 @app.function(gpu="l4", retries=3, volumes=volumes, image=inference_image, timeout=1800)

@@ -6,4 +6,17 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "modal>=1.2.0",
+    "triton-kernels",
+    "vllm>=0.11.0",
+]
+
+[tool.uv.sources]
+triton-kernels = { git = "https://github.com/triton-lang/triton.git", subdirectory = "python/triton_kernels", rev = "v3.5.0" }
+
+[[tool.uv.index]]
+url = "https://wheels.vllm.ai/nightly"
+
+[dependency-groups]
+dev = [
+    "vllm>=0.11.1rc3.dev57",
 ]
